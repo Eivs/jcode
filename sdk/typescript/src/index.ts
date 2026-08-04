@@ -2,7 +2,7 @@
  * TypeScript SDK for the jcode harness API.
  *
  * ```ts
- * import { JcodeClient } from "@jcode/sdk";
+ * import { JcodeClient } from "@1jehuang/jcode-sdk";
  * const client = await JcodeClient.connect({ clientName: "my-app/1.0" });
  * const session = await client.createSession(process.cwd());
  * const turn = await client.run(session.session_id, "hello");
@@ -14,5 +14,31 @@
 export * from "./protocol.js";
 export * from "./sockets.js";
 export * from "./framing.js";
-export { JcodeClient, HarnessError, unixSocketTransport } from "./client.js";
-export type { ConnectOptions, Transport, TurnResult } from "./client.js";
+export { HarnessError } from "./errors.js";
+export {
+  launchInstance,
+  inheritCredentials,
+  userJcodeHome,
+  userAppConfigDir,
+} from "./launch.js";
+export type { LaunchOptions, LaunchedInstance } from "./launch.js";
+export { JcodeClient, unixSocketTransport } from "./client.js";
+export type {
+  ConnectOptions,
+  FileContent,
+  FileStatus,
+  GlobalEventsOptions,
+  RunOptions,
+  RunStructuredOptions,
+  RuntimeInfo,
+  SendMessageOptions,
+  StructuredTurnResult,
+  Transport,
+  TurnResult,
+} from "./client.js";
+export { StructuredOutputError } from "./structured.js";
+export type {
+  StructuredOutputAttempt,
+  StructuredOutputSchema,
+  StructuredValidationIssue,
+} from "./structured.js";
