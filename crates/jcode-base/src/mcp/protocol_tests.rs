@@ -117,7 +117,64 @@ fn test_mcp_http_server_is_not_stdio() {
     let config: McpConfig = serde_json::from_str(json).unwrap();
     let server = config.servers.get("remote").unwrap();
     assert!(!server.is_stdio());
+    assert_eq!(
+        server.transport_kind(),
+        crate::mcp::TransportKind::StreamableHttp
+    );
     assert_eq!(server.url.as_deref(), Some("https://example.com/mcp"));
+}
+
+#[test]
+fn test_mcp_sse_server_transport_kind() {
+    let json = r#"{
+            "mcpServers": {
+                "remote": {
+                    "type": "sse",
+                    "url": "https://example.com/sse"
+                }
+            }
+        }"#;
+    let config: McpConfig = serde_json::from_str(json).unwrap();
+    let server = config.servers.get("remote").unwrap();
+    assert!(!server.is_stdio());
+    assert_eq!(server.transport_kind(), crate::mcp::TransportKind::Sse);
+}
+
+#[test]
+fn test_mcp_url_without_type_defaults_to_streamable_http() {
+    // Claude Code also accepts a bare `url` (no `type`); that is Streamable
+    // HTTP, not SSE.
+    let json = r#"{
+            "mcpServers": {
+                "remote": { "url": "https://example.com/mcp" }
+            }
+        }"#;
+    let config: McpConfig = serde_json::from_str(json).unwrap();
+    let server = config.servers.get("remote").unwrap();
+    assert_eq!(
+        server.transport_kind(),
+        crate::mcp::TransportKind::StreamableHttp
+    );
+}
+
+#[test]
+fn test_mcp_http_headers_are_parsed() {
+    let json = r#"{
+            "mcpServers": {
+                "remote": {
+                    "type": "http",
+                    "url": "https://example.com/mcp",
+                    "headers": {"Authorization": "Bearer tok"}
+                }
+            }
+        }"#;
+    let config: McpConfig = serde_json::from_str(json).unwrap();
+    let server = config.servers.get("remote").unwrap();
+    let headers = server.headers.as_ref().expect("headers parsed");
+    assert_eq!(
+        headers.get("Authorization").map(String::as_str),
+        Some("Bearer tok")
+    );
 }
 
 #[test]
@@ -439,4 +496,52 @@ fn claude_json_http_entry_does_not_displace_jcode_stdio_server() {
         crate::env::remove_var("JCODE_HOME");
     }
     result.expect("issue #653 merge assertions");
+}
+
+#[test]
+fn load_keeps_http_and_sse_servers() {
+    // HTTP/SSE servers are now natively supported: a `type: http` or
+    // `type: sse` entry must survive loading (previously it was dropped).
+    let _guard = crate::storage::lock_test_env();
+    let original_cwd = std::env::current_dir().expect("current cwd");
+    let previous_home = std::env::var_os("JCODE_HOME");
+    let home = tempfile::tempdir().expect("home tempdir");
+    crate::env::set_var("JCODE_HOME", home.path());
+    std::env::set_current_dir(home.path()).expect("set cwd");
+
+    std::fs::write(
+        home.path().join("mcp.json"),
+        r#"{"mcpServers":{
+            "remote-http":{"type":"http","url":"https://example.com/mcp"},
+            "remote-sse":{"type":"sse","url":"https://example.com/sse"},
+            "broken":{"type":"http"}
+        }}"#,
+    )
+    .expect("write mcp config");
+
+    let result = std::panic::catch_unwind(|| {
+        let config = McpConfig::load_for_dir(Some(home.path()));
+        // Both HTTP servers with a url are kept and dispatch to the right
+        // transport.
+        let http = config.servers.get("remote-http").expect("http server kept");
+        assert_eq!(
+            http.transport_kind(),
+            crate::mcp::TransportKind::StreamableHttp
+        );
+        let sse = config.servers.get("remote-sse").expect("sse server kept");
+        assert_eq!(sse.transport_kind(), crate::mcp::TransportKind::Sse);
+        // A url-less entry is dropped: nothing to connect to.
+        assert!(
+            !config.servers.contains_key("broken"),
+            "server with neither command nor url must be dropped"
+        );
+    });
+
+    std::env::set_current_dir(original_cwd).expect("restore cwd");
+    if let Some(previous_home) = previous_home {
+        crate::env::set_var("JCODE_HOME", previous_home);
+    } else {
+        crate::env::remove_var("JCODE_HOME");
+    }
+    result.expect("http/sse server retention assertions");
 }

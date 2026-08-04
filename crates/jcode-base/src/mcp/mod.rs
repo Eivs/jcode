@@ -1,8 +1,9 @@
 //! MCP (Model Context Protocol) client implementation
 //!
-//! Connects to MCP servers that provide tools via JSON-RPC over stdio.
-//! Supports shared server pools so multiple sessions reuse the same
-//! MCP server processes instead of spawning duplicates.
+//! Connects to MCP servers that provide tools via JSON-RPC over stdio
+//! (subprocess), Streamable HTTP, or legacy SSE. Supports shared server pools
+//! so multiple sessions reuse the same MCP server processes instead of
+//! spawning duplicates.
 
 mod client;
 mod manager;
@@ -10,6 +11,7 @@ pub mod pool;
 mod protocol;
 pub mod schema_cache;
 mod tool;
+mod transport;
 
 pub use client::{McpClient, McpHandle};
 pub use manager::McpManager;

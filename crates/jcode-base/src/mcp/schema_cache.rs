@@ -79,6 +79,18 @@ pub fn fingerprint_config(config: &McpServerConfig) -> String {
         v.hash(&mut hasher);
         0u8.hash(&mut hasher);
     }
+    // Transport fields: HTTP/SSE servers are identified by their URL, headers,
+    // and transport kind rather than a command.
+    config.transport.hash(&mut hasher);
+    config.url.hash(&mut hasher);
+    if let Some(headers) = &config.headers {
+        let sorted_headers: SortedMap<&String, &String> = headers.iter().collect();
+        for (k, v) in sorted_headers {
+            k.hash(&mut hasher);
+            v.hash(&mut hasher);
+            0u8.hash(&mut hasher);
+        }
+    }
     config.shared.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
 }

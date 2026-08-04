@@ -166,11 +166,24 @@ pub struct ResourceContent {
     pub blob: Option<String>,
 }
 
+/// Transport protocol used to reach an MCP server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportKind {
+    /// Local subprocess speaking JSON-RPC over stdin/stdout (newline-delimited).
+    Stdio,
+    /// MCP Streamable HTTP: JSON-RPC requests are POSTed to the server URL;
+    /// responses come back as `application/json` or, for asynchronous servers,
+    /// over a `text/event-stream` GET connection (MCP 2025-03-26 / 2025-06-18).
+    StreamableHttp,
+    /// Legacy HTTP+SSE: a GET request opens a `text/event-stream` whose
+    /// `endpoint` event names the POST endpoint for JSON-RPC requests.
+    Sse,
+}
+
 /// MCP server configuration
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct McpServerConfig {
-    /// Command for stdio servers. Empty for HTTP/SSE servers, which jcode does
-    /// not yet support (such entries are skipped at load time).
+    /// Command for stdio servers. Empty for HTTP/SSE servers.
     #[serde(default)]
     pub command: String,
     #[serde(default)]
@@ -182,13 +195,18 @@ pub struct McpServerConfig {
     /// Stateful servers (Playwright browser) should not be shared.
     #[serde(default = "default_shared")]
     pub shared: bool,
-    /// Transport type from Claude Code configs ("stdio", "http", "sse"). Used
-    /// only to recognize and skip non-stdio servers; defaults to stdio.
+    /// Transport type from Claude Code configs ("stdio", "http", "sse",
+    /// "streamable-http"). Defaults to stdio when absent and a command is set.
     #[serde(rename = "type", default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
-    /// URL for HTTP/SSE servers (Claude Code compat). Unused by jcode today.
+    /// URL for HTTP/SSE servers (Claude Code compat). Required when `command`
+    /// is empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// Optional HTTP headers sent with every request to an HTTP/SSE server
+    /// (Claude Code compat), e.g. `{"Authorization": "Bearer ..."}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub headers: Option<std::collections::HashMap<String, String>>,
     /// Whether this server is enabled (default: true). Disabled servers stay
     /// registered in config but are not spawned or connected at load time
     /// until re-enabled (issue #436). opencode-style `"enabled": false`.
@@ -201,17 +219,33 @@ pub struct McpServerConfig {
 }
 
 impl McpServerConfig {
-    /// jcode currently only supports stdio (command-based) MCP servers. A config
-    /// entry is stdio when it has a command and is not explicitly an http/sse
-    /// transport.
-    pub fn is_stdio(&self) -> bool {
+    /// The transport protocol this config speaks. A `type` field wins; without
+    /// one, a configured `url` implies Streamable HTTP and anything else
+    /// (command set) is stdio.
+    pub fn transport_kind(&self) -> TransportKind {
         if let Some(t) = &self.transport {
-            let t = t.to_ascii_lowercase();
-            if t == "http" || t == "sse" || t == "streamable-http" {
-                return false;
+            match t.to_ascii_lowercase().as_str() {
+                "http" | "streamable" | "streamable-http" | "streamable_http" => {
+                    return TransportKind::StreamableHttp;
+                }
+                "sse" => return TransportKind::Sse,
+                "stdio" | "command" => return TransportKind::Stdio,
+                _ => {}
             }
         }
-        !self.command.trim().is_empty()
+        if self.url.is_some() {
+            return TransportKind::StreamableHttp;
+        }
+        TransportKind::Stdio
+    }
+
+    /// Whether this config launches a local subprocess. An entry counts as
+    /// stdio only when it actually has a command to run.
+    pub fn is_stdio(&self) -> bool {
+        match self.transport_kind() {
+            TransportKind::Stdio => !self.command.trim().is_empty(),
+            TransportKind::StreamableHttp | TransportKind::Sse => false,
+        }
     }
 
     /// Whether this server should be spawned/connected automatically.
@@ -385,6 +419,7 @@ impl McpConfig {
                             shared,
                             transport: None,
                             url: None,
+                            headers: None,
                             enabled: None,
                             disabled: None,
                         },
@@ -506,16 +541,15 @@ impl McpConfig {
             );
         }
 
-        // jcode only supports stdio servers today. Drop HTTP/SSE entries (common
-        // in Claude Code configs) so they don't fail to spawn, but log them so
-        // the omission is visible.
+        // Drop entries that have neither a command (stdio) nor a url
+        // (HTTP/SSE): there is nothing to launch or connect to. HTTP/SSE
+        // servers are kept and connected natively by their transport.
         merged.servers.retain(|name, cfg| {
-            let keep = cfg.is_stdio();
+            let keep = !cfg.command.trim().is_empty() || cfg.url.is_some();
             if !keep {
                 crate::logging::info(&format!(
-                    "MCP: Skipping non-stdio server '{}' ({}); HTTP/SSE transports are not yet supported",
-                    name,
-                    cfg.transport.as_deref().unwrap_or("http")
+                    "MCP: Skipping server '{}': no command and no url",
+                    name
                 ));
             }
             keep
@@ -524,12 +558,12 @@ impl McpConfig {
         merged
     }
 
-    /// Merge `incoming` over `existing`, except that an entry jcode cannot run
-    /// (HTTP/SSE) never displaces a working stdio entry for the same name.
+    /// Merge `incoming` over `existing`, except that a stdio entry is never
+    /// displaced by an HTTP/SSE entry for the same name.
     ///
-    /// Without this, a `type: http` entry in `~/.claude.json` would overwrite a
-    /// working stdio server from `~/.jcode/mcp.json` and then be dropped by the
-    /// non-stdio filter, silently losing the server (issue #653).
+    /// Both transports are runnable today, but a local subprocess definition
+    /// is a deliberate user choice over a remote URL, so a lower-precedence
+    /// remote entry must not silently replace it (issue #653).
     fn merge_servers_preferring_runnable(
         existing: &mut std::collections::HashMap<String, McpServerConfig>,
         incoming: std::collections::HashMap<String, McpServerConfig>,

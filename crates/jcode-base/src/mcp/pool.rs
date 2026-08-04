@@ -452,6 +452,7 @@ mod tests {
                 shared: false,
                 transport: None,
                 url: None,
+                headers: None,
                 enabled: None,
                 disabled: None,
             },

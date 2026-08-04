@@ -1,15 +1,14 @@
 //! MCP Client - handles communication with a single MCP server
 
 use super::protocol::*;
+use super::transport::{
+    McpConnection, ResponseRouter, SseTransport, StdioTransport, StreamableHttpTransport,
+};
 use anyhow::{Context, Result};
 use serde_json::Value;
-use std::collections::HashMap;
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
 /// Shared communication handle for an MCP server.
 /// Multiple sessions can hold clones of this and send concurrent requests.
@@ -18,7 +17,7 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 pub struct McpHandle {
     pub(crate) name: String,
     request_id: Arc<AtomicU64>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>>,
+    router: ResponseRouter,
     writer_tx: mpsc::Sender<String>,
     server_info: Arc<std::sync::RwLock<Option<ServerInfo>>>,
     capabilities: Arc<std::sync::RwLock<ServerCapabilities>>,
@@ -32,10 +31,7 @@ impl McpHandle {
         let request = JsonRpcRequest::new(id, method, params);
 
         let (tx, rx) = oneshot::channel();
-        {
-            let mut pending = self.pending.lock().await;
-            pending.insert(id, tx);
-        }
+        self.router.register(id, tx).await;
 
         let msg = serde_json::to_string(&request)? + "\n";
         self.writer_tx
@@ -114,12 +110,12 @@ impl McpHandle {
     }
 }
 
-/// MCP Client - owns the child process and provides shared handles.
-/// Only one McpClient exists per MCP server process, but many McpHandle
+/// MCP Client - owns the connection (subprocess or HTTP) and provides shared
+/// handles. Only one McpClient exists per MCP server, but many McpHandle
 /// clones can be distributed to different sessions.
 pub struct McpClient {
     handle: McpHandle,
-    child: Child,
+    connection: McpConnection,
 }
 
 impl McpClient {
@@ -128,7 +124,8 @@ impl McpClient {
         Self::connect_in_dir(name, config, None).await
     }
 
-    /// Connect to an MCP server, optionally running it in `working_dir`.
+    /// Connect to an MCP server, optionally running stdio servers in
+    /// `working_dir`. HTTP/SSE servers ignore the working directory.
     ///
     /// The working directory is only applied when it exists; otherwise the
     /// subprocess falls back to inheriting the current process cwd (issue #557).
@@ -137,124 +134,75 @@ impl McpClient {
         config: &McpServerConfig,
         working_dir: Option<&std::path::Path>,
     ) -> Result<Self> {
-        let working_dir = working_dir.filter(|dir| dir.is_dir());
-        crate::logging::info(&format!(
-            "MCP: Connecting to '{}' ({} {:?}) cwd={:?}",
-            name, config.command, config.args, working_dir
-        ));
+        let router = ResponseRouter::new();
+        let (writer_tx, writer_rx) = mpsc::channel::<String>(32);
 
-        let mut env: HashMap<String, String> = std::env::vars().collect();
-        env.extend(config.env.clone());
-
-        let mut command = Command::new(&config.command);
-        command
-            .args(&config.args)
-            .envs(&env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(dir) = working_dir {
-            command.current_dir(dir);
-        }
-        let mut child = command
-            .spawn()
-            .with_context(|| format!("Failed to spawn MCP server: {}", config.command))?;
-
-        let stdin = child.stdin.take().context("No stdin")?;
-        let stdout = child.stdout.take().context("No stdout")?;
-        let stderr = child.stderr.take().context("No stderr")?;
-
-        // Spawn stderr reader
-        let server_name = name.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let trimmed = line.trim();
-                        if !trimmed.is_empty() {
-                            crate::logging::warn(&format!(
-                                "MCP [{}] stderr: {}",
-                                server_name, trimmed
-                            ));
-                        }
+        let connection = match config.transport_kind() {
+            TransportKind::Stdio => {
+                let working_dir = working_dir.filter(|dir| dir.is_dir());
+                crate::logging::info(&format!(
+                    "MCP: Connecting to '{}' ({} {:?}) cwd={:?}",
+                    name, config.command, config.args, working_dir
+                ));
+                let transport =
+                    StdioTransport::spawn(&name, config, working_dir, router.clone(), writer_rx)?;
+                McpConnection::Stdio(transport)
+            }
+            TransportKind::StreamableHttp | TransportKind::Sse => {
+                let url = config
+                    .url
+                    .as_deref()
+                    .with_context(|| format!("MCP server '{}' has no url", name))?;
+                crate::logging::info(&format!(
+                    "MCP: Connecting to '{}' via {} ({})",
+                    name,
+                    match config.transport_kind() {
+                        TransportKind::Sse => "SSE",
+                        _ => "Streamable HTTP",
+                    },
+                    url
+                ));
+                match config.transport_kind() {
+                    TransportKind::StreamableHttp => {
+                        let transport = StreamableHttpTransport::spawn(
+                            &name,
+                            url,
+                            &config.headers,
+                            router.clone(),
+                            writer_rx,
+                        )
+                        .await
+                        .with_context(|| format!("MCP server '{}' HTTP transport failed", name))?;
+                        McpConnection::StreamableHttp(transport)
                     }
-                    Err(_) => break,
+                    TransportKind::Sse => {
+                        let transport = SseTransport::spawn(
+                            &name,
+                            url,
+                            &config.headers,
+                            router.clone(),
+                            writer_rx,
+                        )
+                        .await
+                        .with_context(|| format!("MCP server '{}' SSE transport failed", name))?;
+                        McpConnection::Sse(transport)
+                    }
+                    TransportKind::Stdio => unreachable!(),
                 }
             }
-        });
-
-        // Setup channels
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<JsonRpcResponse>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let (writer_tx, mut writer_rx) = mpsc::channel::<String>(32);
-
-        // Spawn writer task
-        let mut stdin = stdin;
-        tokio::spawn(async move {
-            while let Some(msg) = writer_rx.recv().await {
-                if stdin.write_all(msg.as_bytes()).await.is_err() {
-                    break;
-                }
-                if stdin.flush().await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        // Spawn reader task
-        let pending_clone = Arc::clone(&pending);
-        let reader_name = name.clone();
-        let mut reader = BufReader::new(stdout);
-        tokio::spawn(async move {
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line).await {
-                    Ok(0) => {
-                        crate::logging::debug(&format!("MCP [{}]: stdout EOF", reader_name));
-                        break;
-                    }
-                    Ok(_) => {
-                        if let Ok(response) = serde_json::from_str::<JsonRpcResponse>(&line) {
-                            if let Some(id) = response.id {
-                                let mut pending = pending_clone.lock().await;
-                                if let Some(tx) = pending.remove(&id) {
-                                    let _ = tx.send(response);
-                                }
-                            }
-                        } else {
-                            let trimmed = line.trim();
-                            if !trimmed.is_empty() {
-                                crate::logging::debug(&format!(
-                                    "MCP [{}] non-JSON output: {}",
-                                    reader_name, trimmed
-                                ));
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        crate::logging::warn(&format!("MCP [{}] read error: {}", reader_name, e));
-                        break;
-                    }
-                }
-            }
-        });
+        };
 
         let handle = McpHandle {
             name: name.clone(),
             request_id: Arc::new(AtomicU64::new(1)),
-            pending,
+            router,
             writer_tx,
             server_info: Arc::new(std::sync::RwLock::new(None)),
             capabilities: Arc::new(std::sync::RwLock::new(ServerCapabilities::default())),
             tools: Arc::new(std::sync::RwLock::new(Vec::new())),
         };
 
-        let mut client = Self { handle, child };
+        let mut client = Self { handle, connection };
 
         client
             .initialize()
@@ -319,26 +267,20 @@ impl McpClient {
         Ok(())
     }
 
-    /// Check if server is still running
+    /// Check if the connection is still alive
     pub fn is_running(&mut self) -> bool {
-        match self.child.try_wait() {
-            Ok(None) => true,
-            Ok(Some(_)) => false,
-            Err(_) => false,
-        }
+        self.connection.is_running()
     }
 
-    /// Shutdown the server
+    /// Shutdown the connection
     pub async fn shutdown(&mut self) {
+        // Best-effort JSON-RPC shutdown, then tear down the transport.
         let _ = self
             .handle
             .writer_tx
             .send("{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\"}\n".to_string())
             .await;
-
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-        let _ = self.child.kill().await;
+        self.connection.shutdown().await;
     }
 
     // === Legacy compatibility methods that delegate to handle ===
@@ -361,12 +303,6 @@ impl McpClient {
 
     pub async fn refresh_tools(&self) -> Result<()> {
         self.handle.refresh_tools().await
-    }
-}
-
-impl Drop for McpClient {
-    fn drop(&mut self) {
-        let _ = self.child.start_kill();
     }
 }
 
@@ -397,6 +333,7 @@ done
             shared: false,
             transport: None,
             url: None,
+            headers: None,
             enabled: None,
             disabled: None,
         }
